@@ -16,6 +16,6 @@ safetensors>=0.4.0
 soundfile>=0.12.1
 torch==2.16.0
 torchvision==0.29.2
-transformers==5.17.0
+transformers==5.25.0
 flash-linear-attention==0.6.2
 ./wheels/causal_conv1d-1.7.0-cp312-cp312-linux_x86_64.whl
