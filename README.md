@@ -52,7 +52,9 @@ higgs auth login
 Create a [Higgsfield API key](https://open.higgsfield.ai/api-keys) and paste the full `id:secret` at the prompt.
 On a server without a system keyring, skip `higgs auth login` and set `HIGGSFIELD_API_KEY` through your secret manager.
 
-### 3. Download the weights
+### 3. Download the BF16 weights for eight GPUs
+
+For one RTX PRO 6000, follow the [Magi-2 Local instructions](#one-rtx-pro-6000).
 
 ```bash
 higgs download magi-2 ckpt/ --local-dir .
@@ -124,7 +126,7 @@ while the layers in between are computed.
 | --- | --- | --- |
 | GPU | One RTX PRO 6000 Blackwell (96 GB) with nothing else running on it: long clips use nearly all of its memory | Server Edition, driver 580.196.07 |
 | Host memory | 214 GiB, of which the process takes about 194 GiB. With less, lower `ram_layers` ([settings](#settings)) | 214 GiB, no swap |
-| Disk space | 325 GB for the checkpoints, and 56 GB more if you convert the text encoder yourself | |
+| Disk space | About 380 GB for the Magi-2 Local CLI download, including both text encoders | |
 | Disk speed | 28 to 56 GB are read per denoising step, more for longer clips. A local NVMe disk of 3 GB/s or more should keep this from limiting all but the shortest clips | 0.6 GB/s |
 | Software | Linux, Python 3.12, Git LFS, and `nvcc` of a CUDA 13 toolkit on the `PATH` | Ubuntu 24.04, CUDA toolkit 13.4 |
 
@@ -145,11 +147,11 @@ pip check && nvcc --version
 
 ### 2. Download the checkpoints
 
-[Install the Higgsfield CLI](#1-install-the-cli), then run from the repository root:
+[Install the Higgsfield CLI](#1-install-the-cli) (v0.4.0 or later), then run these commands from the repository root.
 
 ```bash
 higgs auth login
-higgs download magi-2-for-consumer-gpu --local-dir .
+higgs download magi-2-local --local-dir .
 ```
 
 [Signing in](#2-sign-in) takes a Higgsfield API key. Repeat the download command to resume.
