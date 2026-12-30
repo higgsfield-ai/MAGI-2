@@ -53,6 +53,14 @@ def broadcast_object(obj: Any) -> Any:
     return box[0]
 
 
+def min_over_ranks(value: int) -> int:
+    if world_size() == 1:
+        return value
+    box = torch.tensor(value, dtype=torch.int64, device=torch.cuda.current_device())
+    dist.all_reduce(box, op=dist.ReduceOp.MIN)
+    return int(box)
+
+
 def broadcast_tensor(x: Optional[torch.Tensor], device: torch.device) -> torch.Tensor:
     """``x`` of rank 0 on every rank's ``device``; the other ranks' ``x`` is ignored and may be None."""
     if world_size() == 1:
@@ -87,25 +95,43 @@ def gather_rows(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def seq_to_head(x: torch.Tensor) -> torch.Tensor:
-    """[s, H, ...] (this rank's rows, every head) -> [ws * s, H / ws, ...] (every row, this rank's heads)."""
-    ws = world_size()
-    if ws == 1:
-        return x
-    s, h = x.shape[0], x.shape[1] // ws
-    send = x.reshape(s, ws, h, *x.shape[2:]).transpose(0, 1).contiguous()
-    recv = torch.empty_like(send)
-    dist.all_to_all_single(recv, send)
-    return recv.reshape(ws * s, h, *x.shape[2:])
+# Rows of every rank exchanged at a time.
+_EXCHANGE_ROWS = 1 << 14
 
 
-def head_to_seq(x: torch.Tensor) -> torch.Tensor:
-    """Inverse of :func:`seq_to_head`: [ws * s, h, ...] -> [s, ws * h, ...]."""
-    ws = world_size()
-    if ws == 1:
-        return x
-    s = x.shape[0] // ws
-    send = x.reshape(ws, s, *x.shape[1:]).contiguous()
-    recv = torch.empty_like(send)
-    dist.all_to_all_single(recv, send)
-    return recv.transpose(0, 1).reshape(s, ws * x.shape[1], *x.shape[2:])
+def _exchange_(x: torch.Tensor) -> torch.Tensor:
+    """All-to-all of x [ws, s, ...] in its own memory: block r, for rank r, becomes the block rank r had for this one."""
+    for a in range(0, x.shape[1], _EXCHANGE_ROWS):
+        rows = slice(a, a + _EXCHANGE_ROWS)
+        send = x[:, rows].contiguous()
+        recv = torch.empty_like(send)
+        dist.all_to_all_single(recv, send)
+        x[:, rows] = recv
+    return x
+
+
+def by_rank(s: int, heads: int, *shape: int, like: torch.Tensor) -> torch.Tensor:
+    """Memory for ``s`` rows of ``heads`` heads as :func:`seq_to_head_` takes them: [ws, s, heads / ws, *shape]."""
+    return like.new_empty(world_size(), s, heads // world_size(), *shape)
+
+
+def split_heads(x: torch.Tensor) -> torch.Tensor:
+    """[n, heads, ...] -> the same rows as they go in memory of :func:`by_rank`: [ws, n, heads / ws, ...]."""
+    return x.unflatten(1, (world_size(), -1)).transpose(0, 1)
+
+
+def merge_heads(x: torch.Tensor) -> torch.Tensor:
+    """Inverse of :func:`split_heads`."""
+    return x.transpose(0, 1).flatten(1, 2)
+
+
+def seq_to_head_(x: torch.Tensor) -> torch.Tensor:
+    """x [ws, s, H / ws, ...], this rank's rows with every head as :func:`split_heads` orders them -> [ws * s, H / ws, ...],
+    every row with this rank's heads, in the same memory."""
+    return (_exchange_(x) if world_size() > 1 else x).flatten(0, 1)
+
+
+def head_to_seq_(x: torch.Tensor) -> torch.Tensor:
+    """Inverse of :func:`seq_to_head_`, in the memory of ``x``."""
+    x = x.unflatten(0, (world_size(), -1))
+    return _exchange_(x) if world_size() > 1 else x

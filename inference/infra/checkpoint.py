@@ -27,7 +27,7 @@ from safetensors import safe_open
 
 from inference.common.magi2_config import ModelConfig, OffloadConfig
 from inference.infra import parallel
-from inference.infra.offload import ExpertStreamer
+from inference.infra.offload import ExpertStreamer, LayerStreamer
 from inference.model.magi2 import Magi2Transformer, MultiHeadMoE
 from inference.utils import print_rank_0
 
@@ -83,9 +83,14 @@ def _stream_int4_experts_(
             raise KeyError(f"expert_weights int4 needs an INT4 checkpoint with the experts of {prefix} in one shard")
         moes.append(moe)
         files.append((paths.pop(), names))
-    model.streamer = ExpertStreamer(files, offload, device, tokens)
+    heads = slice(moes[0].head_start, min(moes[0].head_start + moes[0].local_heads, moes[0].num_heads))
+
+    def stream_layers() -> None:
+        model.layer_streamer = LayerStreamer(model.block.layers, device)
+
+    model.streamer = ExpertStreamer(files, heads, offload, device, tokens, stream_layers)
     for i, moe in enumerate(moes):
-        moe.stream_experts = functools.partial(model.streamer.experts, i, moe.num_heads)
+        moe.stream_experts = functools.partial(model.streamer.experts, i)
     return {name for _, names in files for name in names.values()}
 
 
@@ -100,8 +105,6 @@ def load_model(
     """Build the model on ``device`` and fill it from ``ckpt_dir``; every parameter and buffer must be found. With
     ``offload``, the INT4 experts are streamed while the model runs instead, with room on the GPU for sequences of
     ``tokens``."""
-    if offload.enabled and parallel.world_size() > 1:
-        raise ValueError(f"offloading runs on one GPU, not {parallel.world_size()}")
     with torch.device("meta"):
         model = Magi2Transformer(config)
     model.to_empty(device=device)
@@ -125,6 +128,8 @@ def load_model(
                         f"{name}: checkpoint {tuple(tensor.shape)} {tensor.dtype}, model {tuple(target.shape)} {target.dtype}"
                     )
                 target.copy_(tensor)
+    loaded = set(targets)
+    del targets, target, tensor  # they would keep the memory of layers that are streamed from here on
     streamed = set()
     if offload.enabled:
         streamed = _stream_int4_experts_(model, index, device, offload, tokens)
@@ -132,8 +137,8 @@ def load_model(
         for module in model.modules():
             if isinstance(module, MultiHeadMoE):
                 module.interleave_gate_up_()
-    unused = len(set(index) - set(targets) - streamed)
+    unused = len(set(index) - loaded - streamed)
     print_rank_0(
-        f"[magi2] loaded {len(targets)} tensors from {ckpt_dir} ({len(streamed)} more are streamed, {unused} unused)"
+        f"[magi2] loaded {len(loaded)} tensors from {ckpt_dir} ({len(streamed)} more are streamed, {unused} unused)"
     )
     return model.eval()

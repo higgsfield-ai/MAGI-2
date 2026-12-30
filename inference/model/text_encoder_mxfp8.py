@@ -79,6 +79,11 @@ def load(model_path: str, device_map: dict[str, int]) -> nn.Module:
     from accelerate import dispatch_model
     from transformers import AutoConfig, Qwen3_5Model
 
+    if torch.cuda.get_device_capability()[0] < 10:
+        raise ValueError(
+            f"{model_path} holds MXFP8 weights, which {torch.cuda.get_device_name()} cannot run: point "
+            "evaluation_config.txt_model_path to the bf16 text encoder"
+        )
     config = AutoConfig.from_pretrained(model_path, local_files_only=True)
     del config.quantization_config
     with torch.device("meta"):

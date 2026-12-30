@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Generate a batch on one GPU of 96 GB (RTX PRO 6000), the experts streamed from RAM and disk (configs/magi2_1gpu.json).
+# Generate a batch on one H100, the experts streamed from host memory (configs/magi2.json).
 #
 #   bash scripts/run_1gpu.sh
 #   RESOLUTION=540p FPS=12.5 bash scripts/run_1gpu.sh
@@ -35,7 +35,7 @@ json.dump(sorted(chosen, key=lambda s: s.get("seconds", 10)), open(target, "w"),
 PY
     [ "$(tr -d '[:space:]' < "$OUTPUT_DIR/$part.json")" = "[]" ] && continue
     echo "[1gpu] $(date '+%F %T') $part clips, $RESOLUTION, $FPS fps -> $OUTPUT_DIR"
-    "$PYTHON" inference/pipeline/entry.py --config configs/magi2_1gpu.json --skip-existing \
+    "$PYTHON" inference/pipeline/entry.py --skip-existing \
         --resolution "$RESOLUTION" --fps "$FPS" --seed "$SEED" --samples "$OUTPUT_DIR/$part.json" \
         --output "$OUTPUT_DIR" "$@"
 done

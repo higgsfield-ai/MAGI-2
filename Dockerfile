@@ -40,7 +40,8 @@ COPY wheels/ /tmp/wheels/
 RUN /usr/bin/python3.12 -m venv /opt/venv && \
     pip install pip==26.2.2 && \
     pip install --no-deps -r /tmp/requirements.lock && \
-    pip install --no-deps --no-index /tmp/wheels/causal_conv1d-1.7.0-cp312-cp312-linux_x86_64.whl && \
+    pip install --no-deps --no-index /tmp/wheels/causal_conv1d-1.7.0-cp312-cp312-linux_x86_64.whl \
+    /tmp/wheels/sageattention-2.2.0+sm90-cp312-cp312-linux_x86_64.whl && \
     pip install --no-deps --no-build-isolation \
     "quack-kernels @ git+https://github.com/Dao-AILab/quack.git@41b9b43444dc568991a4ca0542eb769d12ac100b" && \
     rm -rf /tmp/requirements.lock /tmp/wheels && \

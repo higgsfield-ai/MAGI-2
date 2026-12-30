@@ -8,7 +8,7 @@ Every rank holds its share of the transformer and runs every denoising step. The
 splits each frame over them. Rank 0 alone holds the text encoder, the Turbo-VAED decoder and the audio VAE: it reads the
 request, broadcasts the conditions and the pixels to encode, and saves the result.
 
-With offloading (one GPU), the text encoder and the transformer take turns: :meth:`Magi2Pipeline.prepare` encodes the
+With offloading, the text encoder and the transformer take turns: :meth:`Magi2Pipeline.prepare` encodes the
 requests, then the transformer is loaded, with room for the longest of them.
 """
 
@@ -280,7 +280,8 @@ class Magi2Pipeline:
         for request in requests:
             _check(request)
         self.close()
-        self.text_encoder = JointTextEncoder(self.ec.txt_model_path, self.device, transient=True)
+        if parallel.is_main():
+            self.text_encoder = JointTextEncoder(self.ec.txt_model_path, self.device, transient=True)
         prepared = [self._inputs(request) for request in requests]
         self.text_encoder = None
         self._prepared = {id(request): (request, inputs.to("cpu")) for request, inputs in zip(requests, prepared)}
@@ -293,6 +294,8 @@ class Magi2Pipeline:
         """Drop the transformer and stop the threads that stream its experts."""
         if self.model is not None and self.model.streamer is not None:
             self.model.streamer.close()
+            if self.model.layer_streamer is not None:
+                self.model.layer_streamer.close()
         self.model = None
         gc.collect()
         torch.cuda.empty_cache()

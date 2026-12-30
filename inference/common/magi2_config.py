@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 from typing import Literal, Optional, Tuple
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 CKPT_ROOT_ENV = "MAGI2_CKPT_ROOT"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -63,8 +63,8 @@ class MoEConfig(BaseModel):
     modality_specific_expert_intermediate_size: int = 2048
     # Width the hidden is projected to before the routed experts; None keeps hidden_size.
     split_merge_intermediate_size: Optional[int] = None
-    # How the routed experts are stored: bf16, or INT4 (RadixArk/MAGI-2-INT4), which runs in MXFP8 and needs
-    # evaluation_config.offload.
+    # How the routed experts are stored: bf16, or INT4 (RadixArk/MAGI-2-INT4), which runs in MXFP8 on Blackwell and in FP8
+    # on Hopper, and needs evaluation_config.offload.
     expert_weights: Literal["bf16", "int4"] = "bf16"
 
 
@@ -86,7 +86,9 @@ class ModelConfig(BaseModel):
     # Kernels of the quantized attention (every layer but the first and the last): cuDNN's MXFP8 ones, or NVIDIA's
     # DeCo-Attention, which adds the first-order quantization error of the scores back. deco: Q and K as MXFP8, V as FP8
     # (data-center GPUs only). deco_nvfp4: Q and K as NVFP4, V as FP8. deco_nvfp4_nvfp4: all as NVFP4 (RTX PRO 6000 only).
-    mxfp8_attention: Literal["deco", "deco_nvfp4", "deco_nvfp4_nvfp4", "cudnn"] = "deco"
+    # cuDNN's and DeCo's formats need Blackwell. sage: SageAttention2's kernel for Hopper (H100), Q and K as INT8, P and V as
+    # FP8 (wheels/sageattention-2.2.0+sm90). bf16: FlashAttention-4, on any GPU.
+    mxfp8_attention: Literal["deco", "deco_nvfp4", "deco_nvfp4_nvfp4", "cudnn", "sage", "bf16"] = "deco"
     # Kernels of the routed experts: SGLang's fused routing and grouped GEMMs, or Quack's grouped GEMMs.
     expert_kernels: Literal["sglang", "quack"] = "sglang"
     mhc_config: MHCConfig = Field(default_factory=MHCConfig)
@@ -137,20 +139,20 @@ class StepCacheConfig(BaseModel):
 
 
 class OffloadConfig(BaseModel):
-    """Running on one GPU with the experts streamed from disk and host memory (:mod:`inference.infra.offload`).
-    A slot holds the experts of one layer, 7.05 GB."""
+    """Running with the experts in host memory, streamed to the GPUs (:mod:`inference.infra.offload`). A slot holds one
+    rank's experts of one layer, 7.05 GB over the number of GPUs."""
+
+    model_config = ConfigDict(extra="forbid")
 
     enabled: bool = False
-    # Slots of page-locked host memory. ram_ring of them stream the layers that fit neither here nor on the GPU.
-    ram_layers: int = Field(25, ge=1)
-    ram_ring: int = Field(2, ge=1)
-    # Slots on the GPU, None for as many as the request leaves room for. gpu_ring of them stream the layers that do not
-    # stay there.
+    # Slots on each GPU. gpu_ring of them stream the layers that do not stay there. None: the ring, and room for 1 layer to
+    # stay on a single GPU or 5 on each of several, fewer if the request leaves no room for them.
     gpu_layers: Optional[int] = Field(None, ge=1)
     gpu_ring: int = Field(2, ge=1)
     io_threads: int = Field(8, ge=1)
-    # Read past the page cache, so that ram_layers is all the host memory the experts take.
-    direct_io: bool = True
+    # Read past the page cache. Without it, a second start is as fast as the host's memory, if that holds the checkpoint
+    # twice.
+    direct_io: bool = False
 
 
 class EvaluationConfig(_PathsModel):

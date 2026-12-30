@@ -16,8 +16,8 @@ Parallelism (see :mod:`inference.infra.parallel`): every rank holds an even shar
 every row of its share of the heads (Ulysses), the MoE gathers every row of its share of the MoE heads (expert
 parallel). Parameter names follow the released checkpoints.
 
-A single GPU holds every row, and the experts do not fit next to them: it runs on INT4 experts streamed from the host
-(:mod:`inference.infra.offload`), and what is several times as wide as the streams is computed for some rows at a time
+Where the experts do not fit next to the rows, they run as INT4 weights streamed from the host
+(:mod:`inference.infra.offload`). What is several times as wide as the streams is computed for some rows at a time
 (:func:`row_chunks`).
 """
 
@@ -61,9 +61,8 @@ _MAX_ROWS = 1 << 15  # a multiple of the 128 rows a tile of MXFP8 scales covers
 
 
 def row_chunks(num_rows: int) -> list[slice]:
-    """All rows in one slice, or on a single GPU, which holds every row of a clip, in slices of at most ``_MAX_ROWS``."""
-    step = _MAX_ROWS if parallel.world_size() == 1 else max(num_rows, 1)
-    return [slice(i, min(i + step, num_rows)) for i in range(0, num_rows, step)]
+    """All rows in slices of at most ``_MAX_ROWS``."""
+    return [slice(i, min(i + _MAX_ROWS, num_rows)) for i in range(0, max(num_rows, 1), _MAX_ROWS)]
 
 
 def by_rows(f: Callable[[slice], torch.Tensor], num_rows: int) -> torch.Tensor:
@@ -150,9 +149,9 @@ def _cu_seqlens(sizes: tuple[int, ...], device: torch.device) -> torch.Tensor:
     return cu.to(device)
 
 
-def _is_sm120(x: torch.Tensor) -> bool:
-    """RTX PRO 6000, RTX 5090: Quack has no TF32 GEMM for them, torch has."""
-    return torch.cuda.get_device_capability(x.device)[0] == 12
+def _no_quack_tf32(x: torch.Tensor) -> bool:
+    """H100, RTX PRO 6000, RTX 5090: Quack has no TF32 GEMM for them, torch has."""
+    return torch.cuda.get_device_capability(x.device)[0] in (9, 12)
 
 
 @contextlib.contextmanager
@@ -171,7 +170,7 @@ class QuackGroupedGemm(GroupedLinear):
     GEMM per modality. fp32 weights run as TF32."""
 
     def forward(self, x: torch.Tensor, sizes: Optional[list[int]] = None) -> torch.Tensor:
-        if x.dtype == torch.float32 and _is_sm120(x):
+        if x.dtype == torch.float32 and _no_quack_tf32(x):
             with _tf32():
                 return super().forward(x, sizes)
         if self.num_modality == 1:
@@ -227,16 +226,33 @@ def _pad(out: torch.Tensor, S: int) -> torch.Tensor:
     return out if out.shape[0] == S else torch.cat([out, out.new_zeros(S - out.shape[0], *out.shape[1:])])
 
 
+# The values of Q (rows x heads x head_dim) one call of an attention kernel takes: it bounds what the kernel allocates, and
+# SageAttention's offsets, which are 32-bit.
+_ATTENTION_VALUES = 1 << 29
+
+
+def _by_heads(qkv: list[torch.Tensor], valid: int, attend: Callable[..., torch.Tensor]) -> torch.Tensor:
+    """``attend(q, k, v, heads)`` of the first ``valid`` rows, [1, valid, heads, D] each, some of the heads at a time. The
+    result takes the place of q; padding rows are zeros."""
+    q, k, v = qkv
+    (_, H, D), G = q.shape, k.shape[1]
+    groups = max(1, min(G, _ATTENTION_VALUES // (valid * D * (H // G))))
+    for a in range(0, G, groups):
+        kv, heads = slice(a, a + groups), slice(a * (H // G), (a + groups) * (H // G))
+        q[:valid, heads] = attend(*(x[None, :valid, h].contiguous() for x, h in ((q, heads), (k, kv), (v, kv))), heads)[0]
+    q[valid:] = 0
+    return q
+
+
 def attention_with_sinks(qkv: list[torch.Tensor], sinks: torch.Tensor, valid: int) -> torch.Tensor:
     """Softmax attention of every one of the first ``valid`` rows over the same rows; q [S, H, D], k / v [S, G, D]
     bf16 (G divides H: grouped-query attention), sinks [H] fp32 logits that join every row's softmax but carry no
-    value (FlashAttention-4 learnable sinks). Padding rows output zeros."""
-    q, k, v = qkv
-    S, H, D = q.shape
-    out, _ = flash_attn_func(
-        q[None, :valid], k[None, :valid], v[None, :valid], softmax_scale=D**-0.5, learnable_sink=sinks
-    )
-    return _pad(out[0], S)
+    value (FlashAttention-4 learnable sinks). Padding rows output zeros. The output takes the place of q."""
+
+    def attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, heads: slice) -> torch.Tensor:
+        return flash_attn_func(q, k, v, softmax_scale=q.shape[-1] ** -0.5, learnable_sink=sinks[heads])[0]
+
+    return _by_heads(qkv, valid, attend)
 
 
 _mxfp8 = None
@@ -259,7 +275,7 @@ def attention_with_sinks_mxfp8(qkv: list[torch.Tensor], sinks: torch.Tensor, val
     if _mxfp8 is None:
         _mxfp8 = CudnnMxfp8Sdpa()
     S, D = qkv[0].shape[0], qkv[0].shape[-1]
-    mx = quantize_qkv_chunked(*(x[None, :valid] for x in qkv), rows=_MAX_ROWS if parallel.world_size() == 1 else valid)
+    mx = quantize_qkv_chunked(*(x[None, :valid] for x in qkv), rows=_MAX_ROWS)
     qkv.clear()
     return _pad(_mxfp8(mx, D**-0.5, sinks=sinks)[0], S)
 
@@ -294,8 +310,38 @@ def attention_with_sinks_deco(
     return _pad(out, S)
 
 
+def attention_with_sinks_sage(qkv: list[torch.Tensor], sinks: torch.Tensor, valid: int) -> torch.Tensor:
+    """:func:`attention_with_sinks` on SageAttention2's kernel for Hopper: Q and K as INT8, P and V as FP8. The sinks are left
+    out: measured over a video, they take 0.001% of the softmax mass on average and 0.2% in the head where they take the
+    most."""
+    from sageattention.core import sageattn_qk_int8_pv_fp8_cuda_sm90
+
+    def attend(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, heads: slice) -> torch.Tensor:
+        return sageattn_qk_int8_pv_fp8_cuda_sm90(q, k, v, tensor_layout="NHD", smooth_k=False)
+
+    return _by_heads(qkv, valid, attend)
+
+
+# The architectures an attention kernel runs on: the major compute capability of the GPU.
+_ATTENTION_ARCHS = {
+    "cudnn": (10, 12), "deco": (10,), "deco_nvfp4": (10, 12), "deco_nvfp4_nvfp4": (12,), "sage": (9,)
+}  # fmt: skip
+
+
+def _check_kernels(config: ModelConfig) -> None:
+    arch, minor = torch.cuda.get_device_capability()
+    kernel = config.mxfp8_attention
+    if arch not in _ATTENTION_ARCHS.get(kernel, (arch,)):
+        choices = [k for k in ATTENTION if arch in _ATTENTION_ARCHS.get(k, (arch,))]
+        raise ValueError(
+            f"arch_config.mxfp8_attention {kernel!r} does not run on {torch.cuda.get_device_name()} (sm_{arch}{minor}): "
+            f"set it to one of {choices}"
+        )
+
+
 ATTENTION = {
     "bf16": attention_with_sinks,
+    "sage": attention_with_sinks_sage,
     "cudnn": attention_with_sinks_mxfp8,
     "deco": attention_with_sinks_deco,
     "deco_nvfp4": functools.partial(attention_with_sinks_deco, qk="nvfp4"),
@@ -319,38 +365,40 @@ class Attention(nn.Module):
         self.k_norm = RMSNorm(D, num_modality, out_dtype=torch.float32)
 
     def _qkv(
-        self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext
+        self, inputs: Callable[[slice], torch.Tensor], n: int, rope: torch.Tensor, ctx: ForwardContext
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """The output gate's logits [rows, H] in the modality order; q [rows, H, D], k and v [rows, G, D] in the sequence
-        order."""
-        n, H, G, D = x.shape[0], self.num_heads_q, self.num_heads_kv, self.head_dim
-        g = x.new_empty(n, H, dtype=torch.float32)
-        q, k, v = x.new_empty(n, H, D), x.new_empty(n, G, D), x.new_empty(n, G, D)
+        order, split by rank (:func:`parallel.by_rank`)."""
+        H, G, D, w = self.num_heads_q, self.num_heads_kv, self.head_dim, self.linear_qkv.weight
+        g = w.new_empty(n, H, dtype=torch.float32)
+        q, k, v = (parallel.by_rank(n, heads, D, like=w) for heads in (H, G, G))
         for rows in row_chunks(n):
             sizes, place = ctx.sizes_of(rows), ctx.perm[rows]
-            y = self.pre_norm(x[rows], sizes)
+            y = self.pre_norm(inputs(rows), sizes)
             g[rows] = self.linear_g(y.float(), sizes)
             qs, ks, vs = self.linear_qkv(y, sizes).split([self.q_size, self.kv_size, self.kv_size], dim=1)
             # Norms run in the modality order, RoPE and attention in the sequence order.
-            q[place] = apply_rope(self.q_norm(qs.reshape(-1, H, D), sizes), rope[place])
-            k[place] = apply_rope(self.k_norm(ks.reshape(-1, G, D), sizes), rope[place])
-            v[place] = vs.reshape(-1, G, D)
+            q[:, place] = parallel.split_heads(apply_rope(self.q_norm(qs.reshape(-1, H, D), sizes), rope[place]))
+            k[:, place] = parallel.split_heads(apply_rope(self.k_norm(ks.reshape(-1, G, D), sizes), rope[place]))
+            v[:, place] = parallel.split_heads(vs.reshape(-1, G, D))
         return g, q, k, v
 
-    def forward(self, x: list[torch.Tensor], rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
-        """x: [rows, hidden], in a list it is taken out of: its memory is free from the projection on."""
-        g, *qkv = self._qkv(x.pop(), rope, ctx)
+    def forward(
+        self, inputs: Callable[[slice], torch.Tensor], n: int, rope: torch.Tensor, ctx: ForwardContext
+    ) -> torch.Tensor:
+        """inputs(rows): [rows, hidden], asked for once for each of the :func:`row_chunks` of the ``n`` rows, in order."""
+        g, *qkv = self._qkv(inputs, n, rope, ctx)
         for i in range(3):
-            qkv[i] = parallel.seq_to_head(qkv[i])
+            qkv[i] = parallel.seq_to_head_(qkv[i])
         sinks = self.sinks.chunk(parallel.world_size(), dim=-1)[parallel.rank()]
-        out = parallel.head_to_seq(self.attend(qkv, sinks, ctx.valid))
+        out = parallel.head_to_seq_(self.attend(qkv, sinks, ctx.valid))
         qkv.clear()
 
         def project(rows: slice) -> torch.Tensor:
-            gated = out[ctx.perm[rows]].float() * torch.sigmoid(g[rows])[..., None]
+            gated = parallel.merge_heads(out[:, ctx.perm[rows]]).float() * torch.sigmoid(g[rows])[..., None]
             return self.linear_proj(gated.flatten(1).bfloat16(), ctx.sizes_of(rows))
 
-        return by_rows(project, out.shape[0])
+        return by_rows(project, n)
 
 
 # ---------------------------------------------------------------------------
@@ -401,7 +449,7 @@ class MultiHeadMoE(nn.Module):
         self.router.register_buffer("expert_bias", torch.zeros(self.padded_heads * E, dtype=torch.float32))
         # Per expert: gate rows, then up rows in the checkpoint; :meth:`interleave_gate_up_` (run once after loading)
         # interleaves them for the fused SwiGLU epilogue. INT4 experts are no parameters: ``stream_experts``, set by the
-        # loader, gives every head's (gate / up, down) weights at every forward.
+        # loader, gives this rank's heads' (gate / up, down) weights at every forward.
         self.int4 = config.expert_weights == "int4"
         self.W_gate_up = None if self.int4 else nn.Parameter(torch.empty(lE, 2 * f, d, dtype=torch.bfloat16))
         self.W_down = None if self.int4 else nn.Parameter(torch.empty(lE, d, f, dtype=torch.bfloat16))
@@ -416,18 +464,6 @@ class MultiHeadMoE(nn.Module):
         for w in self.W_gate_up:
             w.copy_(interleave_gate_up(w))
         self.gate_up_interleaved = True
-
-    @contextlib.contextmanager
-    def expert_weights(self) -> Iterator[Optional[list]]:
-        """The streamed weights of every head, on the GPU for the length of the block; None if they are parameters."""
-        if not self.int4:
-            yield None
-            return
-        stream = self.stream_experts()
-        try:
-            yield list(itertools.islice(stream, self.num_heads))
-        finally:
-            stream.close()  # hands their memory back
 
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """x [S, lH, d] -> per local head the top-k (probs, expert ids), each [lH, S, top_k]."""
@@ -488,11 +524,39 @@ class MultiHeadMoE(nn.Module):
             out.index_put_((idx.long(),), y.float() * weights[r0:r1, None], accumulate=True)
         return out.view(S, lH, d).to(x.dtype)
 
-    def _sglang_experts(self, x: torch.Tensor, weights: Optional[list]) -> torch.Tensor:
+    def _logits(self, x: torch.Tensor, heads: slice) -> torch.Tensor:
+        """x [S, h, d], the rows of the local ``heads`` -> the router's [h, S, E] fp32 logits."""
+        E, first = self.num_experts, self.head_start
+        gate = self.router.weight[(first + heads.start) * E : (first + heads.stop) * E].view(-1, E, self.d_head)
+        return torch.bmm(x.transpose(0, 1).float(), gate.transpose(1, 2))
+
+    def _bias(self, heads: slice) -> torch.Tensor:
+        E, first = self.num_experts, self.head_start
+        return self.router.expert_bias[(first + heads.start) * E : (first + heads.stop) * E].view(-1, E)
+
+    def _int4_experts(self, x: torch.Tensor) -> torch.Tensor:
+        """:meth:`_sglang_experts` on the streamed INT4 weights (:mod:`inference.model.experts_int4`), in the memory of
+        ``x``. A head's weights are unpacked once, for all of its rows, which run some at a time."""
+        import inference.third_party  # noqa: F401
+        from sglang.kernels.ops.diffusion.routing.magi2_route_triton import magi2_route_post_exact
+
+        stream = self.stream_experts()
+        try:
+            for h, weights in enumerate(stream):
+                head, weights = slice(h, h + 1), experts_int4.unpack(*weights, self.num_experts)
+                for part in x.split(experts_int4.chunk_rows(x.device)):
+                    ids, probs, ranks, counts = magi2_route_post_exact(
+                        self._logits(part[:, head], head), self._bias(head), self.top_k, self.route_scale, True, 1e-12
+                    )
+                    experts_int4.experts(part[:, h], ids[0], probs[0], ranks[0], counts[0], weights, part[:, h])
+        finally:
+            stream.close()  # hands their memory back
+        return x
+
+    def _sglang_experts(self, x: torch.Tensor) -> torch.Tensor:
         """:meth:`_route` and :meth:`_experts` on SGLang's kernels (Triton / Gluon), one local head at a time: the same
-        experts and arithmetic, but a row adds its experts up in the order of their numbers, not of their scores. INT4
-        ``weights`` run on :func:`inference.model.experts_int4.experts` instead, with the same routing."""
-        if not (self.int4 or self.gate_up_interleaved):
+        experts and arithmetic, but a row adds its experts up in the order of their numbers, not of their scores."""
+        if not self.gate_up_interleaved:
             raise RuntimeError("call interleave_gate_up_() after loading the expert weights")
         import inference.third_party  # noqa: F401
         from sglang.kernels.ops.diffusion.gemm.magi2_moe_triton import magi2_moe_bf16_ranked
@@ -503,15 +567,13 @@ class MultiHeadMoE(nn.Module):
         out = torch.zeros_like(x) if nh < lH else torch.empty_like(x)
         if nh == 0:
             return out
-        rows = slice(self.head_start * E, (self.head_start + nh) * E)
-        gate, bias = self.router.weight[rows].view(nh, E, self.d_head), self.router.expert_bias[rows].view(nh, E)
-        logits = torch.bmm(x[:, :nh].transpose(0, 1).float(), gate.transpose(1, 2))
-        ids, probs, ranks, counts = magi2_route_post_exact(logits, bias, self.top_k, self.route_scale, True, 1e-12)
+        heads = slice(0, nh)
+        logits = self._logits(x[:, heads], heads)
+        ids, probs, ranks, counts = magi2_route_post_exact(
+            logits, self._bias(heads), self.top_k, self.route_scale, True, 1e-12
+        )
         del logits
         for h in range(nh):
-            if self.int4:
-                experts_int4.experts(x[:, h], ids[h], probs[h], ranks[h], counts[h], *weights[h], out[:, h])
-                continue
             own = slice(h * E, (h + 1) * E)
             magi2_moe_bf16_ranked(
                 x[:, h], ids[h], ranks[h], counts[h], probs[h], self.W_gate_up[own], self.W_down[own], 1.702, 7.0,
@@ -519,19 +581,30 @@ class MultiHeadMoE(nn.Module):
             )
         return out
 
-    def forward(self, x: torch.Tensor, weights: Optional[list] = None) -> torch.Tensor:
-        """``weights``: what :meth:`expert_weights` gives."""
-        s = x.shape[0]
-        heads = x.view(s, self.num_heads, self.d_head)
+    def split(self, x: torch.Tensor, out: Optional[torch.Tensor], rows: slice, n: int) -> torch.Tensor:
+        """Put ``rows`` of the ``n`` rows of input, x [rows, hidden], into the memory :meth:`forward` takes."""
+        if out is None:
+            out = parallel.by_rank(n, self.padded_heads, self.d_head, like=x)
+        heads = x.view(-1, self.num_heads, self.d_head)
         if self.padded_heads > self.num_heads:
-            heads = torch.cat([heads, heads.new_zeros(s, self.padded_heads - self.num_heads, self.d_head)], dim=1)
-        heads = parallel.seq_to_head(heads)
-        if self.kernels == "sglang":
-            out = self._sglang_experts(heads, weights)
+            heads = F.pad(heads, (0, 0, 0, self.padded_heads - self.num_heads))
+        out[:, rows] = parallel.split_heads(heads)
+        return out
+
+    def merge(self, x: torch.Tensor, rows: slice) -> torch.Tensor:
+        """``rows`` of what :meth:`forward` returned, [rows, hidden]."""
+        return parallel.merge_heads(x[:, rows])[:, : self.num_heads].flatten(1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """x as :meth:`split` gives it; the result, for :meth:`merge`, with INT4 experts in the same memory."""
+        heads = parallel.seq_to_head_(x)
+        if self.int4:
+            out = self._int4_experts(heads)
+        elif self.kernels == "sglang":
+            out = self._sglang_experts(heads)
         else:
             out = self._experts(heads, *self._route(heads))
-        out = parallel.head_to_seq(out)
-        return out[:, : self.num_heads].reshape(s, -1)
+        return parallel.head_to_seq_(out)
 
 
 class MoELayer(nn.Module):
@@ -553,16 +626,23 @@ class MoELayer(nn.Module):
         self.modality_down_proj = QuackGroupedGemm(specific, hidden, NUM_MODALITY)
 
     def forward(self, x: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
-        def moe(rows: slice) -> torch.Tensor:
+        """The result takes the place of ``x``."""
+        n, routed = x.shape[0], None
+        # The experts take all rows at once: streamed weights are unpacked for every pass over them.
+        for rows in row_chunks(n):
+            routed = self.moe_mlp.split(self.split_linear(self.pre_norm(x[rows], ctx.sizes_of(rows))), routed, rows, n)
+        routed = self.moe_mlp(routed)
+
+        def merge(rows: slice) -> torch.Tensor:
             sizes = ctx.sizes_of(rows)
             y = self.pre_norm(x[rows], sizes)
-            routed = self.merge_linear(self.moe_mlp(self.split_linear(y), weights))
             shared = self.shared_down_proj(swiglu7(self.shared_gate_up_proj(y)).to(y.dtype))
             specific = swiglu7(self.modality_gate_up_proj(y, sizes)).to(y.dtype)
-            return routed + (shared + self.modality_down_proj(specific, sizes))
+            return self.merge_linear(self.moe_mlp.merge(routed, rows)) + (shared + self.modality_down_proj(specific, sizes))
 
-        with self.moe_mlp.expert_weights() as weights:
-            return by_rows(moe, x.shape[0])
+        for rows in row_chunks(n):
+            x[rows] = merge(rows)
+        return x
 
 
 # ---------------------------------------------------------------------------
@@ -572,7 +652,7 @@ class MoELayer(nn.Module):
 
 def _tf32_gemm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     """x @ w.T on fp32 operands, as :class:`QuackGroupedGemm` runs it (TF32)."""
-    if _is_sm120(x):
+    if _no_quack_tf32(x):
         with _tf32():
             return F.linear(x, w)
     return quack_gemm(x, w.t(), tuned=False)
@@ -596,12 +676,13 @@ class HyperConnection(nn.Module):
     def reset_buffers(self) -> None:
         self.scale.fill_(1.0)
 
+    def pre_rows(self, s: torch.Tensor, rows: slice, ctx: ForwardContext) -> tuple[torch.Tensor, ...]:
+        """:meth:`pre` of some of the rows."""
+        return tile_pre(s[rows], self.proj.weight, ctx.sizes_of(rows), self.bias, self.scale, gemm=_tf32_gemm)
+
     def pre(self, s: torch.Tensor, ctx: ForwardContext) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Streams s [T, n, c] -> (h_post [T, n], h_res [T, n, n], branch input [T, c]), all in s's dtype."""
-        parts = [
-            tile_pre(s[rows], self.proj.weight, ctx.sizes_of(rows), self.bias, self.scale, gemm=_tf32_gemm)
-            for rows in row_chunks(s.shape[0])
-        ]
+        parts = [self.pre_rows(s, rows, ctx) for rows in row_chunks(s.shape[0])]
         return parts[0] if len(parts) == 1 else tuple(torch.cat(part) for part in zip(*parts))
         T, n = s.shape[0], self.n
         x = rms_norm(s.flatten(1), None, [], 1e-6, torch.float32)
@@ -647,8 +728,16 @@ class TransformerLayer(nn.Module):
 
     def forward(self, x: torch.Tensor, rope: torch.Tensor, ctx: ForwardContext) -> torch.Tensor:
         s = x.view(x.shape[0], self.n, -1)
-        h_post, h_res, *inp = self.mhc_attn.pre(s, ctx)
-        s = HyperConnection.post(s, self.attention(inp, rope, ctx), h_post, h_res)
+        mixes = []
+
+        def inputs(rows: slice) -> torch.Tensor:
+            *mix, inp = self.mhc_attn.pre_rows(s, rows, ctx)
+            mixes.append(mix)
+            return inp
+
+        out = self.attention(inputs, s.shape[0], rope, ctx)
+        s = HyperConnection.post(s, out, *(torch.cat(mix) for mix in zip(*mixes)))
+        del out
         h_post, h_res, inp = self.mhc_mlp.pre(s, ctx)
         s = HyperConnection.post(s, self.mlp(inp, ctx), h_post, h_res)
         return s.reshape(x.shape[0], -1)
@@ -757,11 +846,13 @@ class Magi2Transformer(nn.Module):
                 f"attention splits its {config.num_heads_kv} key / value heads over the ranks: run on a number of "
                 f"GPUs that divides {config.num_heads_kv}, not {parallel.world_size()}"
             )
+        _check_kernels(config)
         self.config = config
         self.pre_adapter = PreAdapter(config)
         self.post_adapter = PostAdapter(config)
         self.block = _Block(config)
         self.streamer = None  # the ExpertStreamer that feeds the MoE layers, when offloading
+        self.layer_streamer = None  # the LayerStreamer of the layers' other weights, if they do not stay on the GPU
 
     @torch.no_grad()
     def forward(
@@ -786,7 +877,9 @@ class Magi2Transformer(nn.Module):
         ctx = ForwardContext(modality, valid)
         hidden = self.pre_adapter(x, text, modality, ctx.inv_perm)
         hidden[:, : time_features.shape[-1]] = time_features[ctx.perm].to(hidden.dtype)
-        for layer in self.block.layers:
+        for i, layer in enumerate(self.block.layers):
+            if self.layer_streamer is not None:
+                self.layer_streamer.use(i)
             hidden = layer(hidden, rope, ctx)
         return parallel.gather_rows(self.post_adapter(hidden, modality, ctx.inv_perm))
 

@@ -19,8 +19,8 @@
     # A batch, one model load
     torchrun --nproc_per_node=8 --module inference.pipeline.entry --samples assets/demo_samples.json --output output/
 
-    # One 96 GB GPU, the INT4 experts streamed from disk and host memory
-    python -m inference.pipeline.entry --config configs/magi2_1gpu.json --samples assets/demo_samples.json
+    # One H100; 2 and 4 work like 8, with their number in --nproc_per_node
+    python -m inference.pipeline.entry --samples assets/demo_samples.json
 """
 
 import argparse

@@ -2,14 +2,16 @@
 #
 # Use of this source code is governed by the license in the LICENSE file at the root of this repository.
 
-"""The routed experts of an INT4 checkpoint, computed in MXFP8: E4M3 weights and activations with one UE8M0 scale per 32
-inputs.
+"""The routed experts of an INT4 checkpoint, computed in the 8-bit format of the GPU's tensor cores.
 
-A head's rows are quantized once and sorted by expert; one grouped QuACK GEMM applies gate and up, the clamped SwiGLU
+Hopper (H100) multiplies plain E4M3: a row of weights and a row of activations have one fp32 scale each, applied to the
+accumulators, and the GEMMs are SGLang's (:func:`magi2_moe_sm103_fp8_ranked`: WGMMA, 128-row tiles of one expert).
+
+Blackwell multiplies MXFP8: E4M3 weights and activations with one UE8M0 scale per 32 inputs. A head's rows are quantized once and sorted by expert; one grouped QuACK GEMM applies gate and up, the clamped SwiGLU
 and the quantization of its output, a second one applies down and writes bf16. The scale factors of a grouped operand
 sit in 128-row tiles: those of expert e start at tile offsets[e] // 128 + e.
 
-The weights stay in the checkpoint's INT4 and are unpacked to MXFP8 for the length of a GEMM: the tensor core reads its
+The weights stay in the checkpoint's INT4 and are unpacked (:func:`unpack`) one head at a time: the tensor core reads its
 operands from shared memory, so a decode inside the GEMM would run once per tile of rows.
 """
 
@@ -31,7 +33,7 @@ from quack.gemm_interface import gemm
 
 import inference.third_party  # noqa: F401
 from inference.model import quack_sm120
-from sglang.kernels.ops.diffusion.gemm.magi2_moe_triton import _combine_kernel
+from sglang.kernels.ops.diffusion.gemm.magi2_moe_triton import _combine_kernel, magi2_moe_sm103_fp8_ranked
 
 quack_sm120.apply()
 
@@ -143,8 +145,52 @@ def unpack_int4(w: Int4Weight, num_experts: int) -> tuple[torch.Tensor, torch.Te
     return q, sf
 
 
-def _operand(w: Int4Weight, num_experts: int) -> BlockScaledOperand:
-    return BlockScaledOperand(*unpack_int4(w, num_experts), MXFP8_E4M3).mT
+@triton.jit
+def _unpack_fp8_kernel(
+    q_ptr, s_ptr, z_ptr, out_ptr, sf_ptr, ROWS: tl.constexpr, K: tl.constexpr, R: tl.constexpr
+):  # fmt: skip
+    r, group = tl.program_id(0) * R + tl.arange(0, R), tl.arange(0, K // 64)[None, :]
+    rows = r.to(tl.int64)[:, None]
+    q = tl.load(q_ptr + (rows * (K // 8) + group * 8)[:, :, None] + tl.arange(0, 8)[None, None, :])
+    offset = (tl.load(z_ptr + group.to(tl.int64) * ROWS + rows).to(tl.float32) + 8388608.0)[:, :, None]
+    s = tl.load(s_ptr + group.to(tl.int64) * ROWS + rows).to(tl.float32)[:, :, None]
+    # [rows, groups, words, 8 codes]
+    n = (((q[:, :, :, None] >> (4 * tl.arange(0, 8))[None, None, None, :]) & 15) | 0x4B000000).to(tl.float32, bitcast=True)
+    v = (n - offset[:, :, :, None]) * s[:, :, :, None]
+    v = tl.reshape(v, (R, K))
+    # The row's largest weight becomes the largest E4M3 value.
+    scale = tl.maximum(tl.max(tl.abs(v), axis=1) / 448.0, 1e-30)
+    v = tl.minimum(tl.maximum(v * (1.0 / scale)[:, None], -448.0), 448.0)
+    tl.store(out_ptr + rows * K + tl.arange(0, K)[None, :], v.to(tl.float8e4nv))
+    tl.store(sf_ptr + r, scale)
+
+
+def unpack_fp8(w: Int4Weight, num_experts: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """The weights' E4M3 values [E, outputs, inputs] and the fp32 scale of every row [E, outputs]."""
+    rows, k, dev = w.codes.shape[0], w.codes.shape[1] * 2, w.codes.device
+    q = torch.empty(num_experts, rows // num_experts, k, dtype=torch.float8_e4m3fn, device=dev)
+    scale = torch.empty(num_experts, rows // num_experts, dtype=torch.float32, device=dev)
+    R = 4096 // k
+    _unpack_fp8_kernel[(rows // R,)](
+        w.codes.view(torch.int32), w.scale, w.zero, q, scale, ROWS=rows, K=k, R=R, num_warps=4
+    )  # fmt: skip
+    return q, scale
+
+
+def _is_hopper(device: torch.device) -> bool:
+    return torch.cuda.get_device_capability(device)[0] == 9
+
+
+def chunk_rows(device: torch.device) -> int:
+    """The rows of a head that run at a time: each takes ``top_k`` slots of some 2 KB."""
+    return 1 << 17 if _is_hopper(device) else 1 << 15
+
+
+def unpack(w_gate_up: Int4Weight, w_down: Int4Weight, num_experts: int) -> tuple:
+    """A head's weights as :func:`experts` takes them; w_gate_up with rows g0, u0, g1, u1, ..."""
+    if _is_hopper(w_down.codes.device):
+        return *unpack_fp8(w_gate_up, num_experts), *unpack_fp8(w_down, num_experts)
+    return tuple(BlockScaledOperand(*unpack_int4(w, num_experts), MXFP8_E4M3).mT for w in (w_gate_up, w_down))
 
 
 def experts(
@@ -153,14 +199,18 @@ def experts(
     weights: torch.Tensor,
     ranks: torch.Tensor,
     counts: torch.Tensor,
-    w_gate_up: Int4Weight,
-    w_down: Int4Weight,
+    unpacked: tuple,
     out: torch.Tensor,
 ) -> None:
     """The weighted sum of every row's routed experts of one head: x [T, d] bf16, its routes as SGLang's router gives them
-    (ids, weights and ranks [T, top_k], counts [E]), w_gate_up with rows g0, u0, g1, u1, ..., out [T, d] bf16."""
+    (ids, weights and ranks [T, top_k], counts [E]), the weights as :func:`unpack` gives them, out [T, d] bf16, which may
+    be x."""
+    if _is_hopper(x.device):
+        magi2_moe_sm103_fp8_ranked(x, ids, ranks, counts, weights, *unpacked, out=out, sm90=True, tanh=True)
+        return
+    w_gate_up, w_down = unpacked
     (T, d), top_k, dev = x.shape, ids.shape[1], x.device
-    E, f = counts.shape[0], w_down.codes.shape[-1] * 2
+    E, f = counts.shape[0], w_down.shape[-2]
     rows, sf_tiles = T * top_k, triton.cdiv(T * top_k, 128) + E - 1
     offsets = F.pad(counts.cumsum(0, dtype=torch.int32), (1, 0))
 
@@ -177,7 +227,7 @@ def experts(
     hidden, hidden_sf = torch.empty(rows, f, dtype=torch.float8_e4m3fn, device=dev), scales(f)
     _swiglu7_mxfp8(
         BlockScaledOperand(a, a_sf, MXFP8_E4M3),
-        _operand(w_gate_up, E),
+        w_gate_up,
         out={"postact": hidden},
         postact_sf=hidden_sf,
         cu_seqlens_m=offsets,
@@ -186,7 +236,7 @@ def experts(
     )
     y = gemm(
         BlockScaledOperand(hidden, hidden_sf, MXFP8_E4M3),
-        _operand(w_down, E),
+        w_down,
         cu_seqlens_m=offsets,
         out_dtype=torch.bfloat16,
         tuned=False,
